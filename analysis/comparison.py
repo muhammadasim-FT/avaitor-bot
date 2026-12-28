@@ -12,8 +12,6 @@ from typing import Any
 
 import numpy as np
 from scipy import stats
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.linear_model import LogisticRegression
 
 from engine.predictor import baseline_probability
 
@@ -43,6 +41,35 @@ def _features(logs: np.ndarray, hits: np.ndarray, start: int) -> np.ndarray:
     )
 
 
+def logistic_regression(
+    train_x: np.ndarray, train_y: np.ndarray, test_x: np.ndarray, *, ridge: float = 10.0
+) -> np.ndarray:
+    """L2-regularised logistic regression by Newton's method (NumPy only)."""
+    design = np.column_stack([np.ones(len(train_x)), train_x])
+    penalty = np.diag([0.0] + [ridge] * train_x.shape[1])
+    weights = np.zeros(design.shape[1])
+    for _ in range(50):
+        p = 1.0 / (1.0 + np.exp(-np.clip(design @ weights, -30, 30)))
+        gradient = design.T @ (p - train_y) + penalty @ weights
+        hessian = (design * (p * (1 - p))[:, None]).T @ design + penalty
+        step = np.linalg.solve(hessian, gradient)
+        weights -= step
+        if np.abs(step).max() < 1e-8:
+            break
+    scores = np.column_stack([np.ones(len(test_x)), test_x]) @ weights
+    return 1.0 / (1.0 + np.exp(-np.clip(scores, -30, 30)))
+
+
+def _random_forest(
+    train_x: np.ndarray, train_y: np.ndarray, test_x: np.ndarray
+) -> np.ndarray:
+    # Imported here: scikit-learn may be absent or blocked by Windows policy.
+    from sklearn.ensemble import RandomForestClassifier
+
+    model = RandomForestClassifier(n_estimators=100, min_samples_leaf=50, random_state=0)
+    return model.fit(train_x, train_y).predict_proba(test_x)[:, 1]
+
+
 def forecasts(
     history: Sequence[float], target: float, house_edge: float
 ) -> tuple[dict[str, np.ndarray], np.ndarray, dict[str, str]]:
@@ -64,20 +91,20 @@ def forecasts(
     features = _features(np.log(values), hits, CONTEXT)
     train_x, test_x = features[: split - CONTEXT], features[split - CONTEXT :]
     train_y = hits[CONTEXT:split]
-    learned: dict[str, Any] = {"logistic_regression": LogisticRegression(C=0.1)}
-    if len(train_y) >= RANDOM_FOREST_MIN_TRAIN:
-        learned["random_forest"] = RandomForestClassifier(
-            n_estimators=100, min_samples_leaf=50, random_state=0
-        )
+    if len(set(train_y)) < 2:
+        skipped["logistic_regression"] = "training data has only one outcome"
+        skipped["random_forest"] = "training data has only one outcome"
     else:
-        skipped["random_forest"] = (
-            f"needs {RANDOM_FOREST_MIN_TRAIN} training rounds, has {len(train_y)}"
-        )
-    for name, model in learned.items():
-        if len(set(train_y)) < 2:
-            skipped[name] = "training data has only one outcome"
-            continue
-        predictions[name] = model.fit(train_x, train_y).predict_proba(test_x)[:, 1]
+        predictions["logistic_regression"] = logistic_regression(train_x, train_y, test_x)
+        if len(train_y) < RANDOM_FOREST_MIN_TRAIN:
+            skipped["random_forest"] = (
+                f"needs {RANDOM_FOREST_MIN_TRAIN} training rounds, has {len(train_y)}"
+            )
+        else:
+            try:
+                predictions["random_forest"] = _random_forest(train_x, train_y, test_x)
+            except ImportError as exc:
+                skipped["random_forest"] = f"scikit-learn could not be loaded: {exc}"
     return predictions, hits[split:], skipped
 
 

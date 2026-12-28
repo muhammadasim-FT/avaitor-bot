@@ -245,6 +245,48 @@ aviator-bot/
 └── README.md
 ```
 
+## Analysis and reports
+
+```powershell
+.\.venv\Scripts\python.exe main.py --report
+```
+
+```powershell
+.\.venv\Scripts\python.exe main.py --analyze
+```
+
+`--report` prints the prediction report as JSON. `--analyze` prints distribution, rolling windows, anomaly and independence tests, and hypothetical strategy results. Model comparison is chronological (first 70% to train, last 30% to test) against historical frequency, needs 200 verified rounds, and uses a random forest only with 1,000 or more training rounds. Logistic regression is implemented with NumPy. The random forest needs scikit-learn; if it cannot load (Windows Application Control has blocked one of its files on this machine), the report lists it as skipped. A `BET` research signal needs good data, a positive expected value at the low end of the interval, and a model that beats the baseline.
+
+## Desktop window
+
+Double-click `Aviator.bat`. Use **Open game**, **Select area** (once, or after resizing Chrome), then **Start** and **Stop**. It shows the live multiplier, recent results and past reach rates. Keep the window off the game area. It places no bets.
+
+## Virtual betting agent
+
+Tick **Virtual betting** in the window (on by default), or add `--simulate` to `--observe`. The agent decides, enters and settles on its own with virtual money. A supervisor blocks entries when data quality is poor, the stake exceeds `AVIATOR_MAX_STAKE_FRACTION` of the balance, or estimates have drifted more than 20 points from results over 50 rounds. Loss, streak and entry limits also apply. **Stop** is the emergency stop. `session_report.json` is updated every 10 rounds and compares the results with always betting the lowest target. No Playwright or browser connection is used: the game is only read from the screen.
+
+## LIVE_OBSERVATION mode
+
+Open the game in Chrome, then drag around the live multiplier once:
+
+```powershell
+.\.venv\Scripts\python.exe main.py --select-region
+```
+
+```powershell
+.\.venv\Scripts\python.exe main.py --observe
+```
+
+To have the app open the page and then track it, use one command instead. It launches your own Chrome, waits while you sign in or pick demo mode, asks for the region if needed, and starts observing. It does not click or type in the page.
+
+```powershell
+.\.venv\Scripts\python.exe main.py --observe --open "https://example.com/game"
+```
+
+Or simply run `run.bat`, which does the same for the game address written inside it. Tracking locks to one window: other windows are not read, and switching that window to another tab pauses it. Only the selected area is captured (region selection shows a one-off snapshot of the game window, which is not saved).
+
+The window is found by title (`--window-title`, default `aviator`, saved with the region). Nothing is read while it is missing, minimised, resized or covered. No bets are placed or simulated. Each session writes `data/sessions/<time>/` with `rounds.jsonl`, `session_report.json` and one cropped image per verified round in `frames/`, to check OCR by eye. REPLAY and LIVE_SIMULATION modes are not built yet.
+
 ## Configuration
 
 `config.py` reads environment variables, loading `.env` from the project root when no explicit mapping is supplied. Real process environment variables take precedence over `.env`. Invalid values raise `ConfigError` at startup. Paths may be absolute or relative to the project root.
@@ -270,6 +312,7 @@ aviator-bot/
 | `AVIATOR_MAX_BETS_PER_SESSION` | `20` | Integer `>= 1` |
 | `AVIATOR_MIN_HISTORY_ROUNDS` | `50` | Integer `>= 1`; minimum verified rounds before any `BET` |
 | `AVIATOR_HOUSE_EDGE` | `0.03` | In `[0.0, 1.0)`; assumption used for the baseline only |
+| `AVIATOR_PAYOUT_FEE` | `0.0` | In `[0.0, 1.0)`; fraction deducted from winnings in `--analyze` and `--report` |
 | `AVIATOR_CRASH_STABLE_READINGS` | `3` | Integer `>= 2` |
 | `AVIATOR_CRASH_STABLE_SECONDS` | `1.0` | `> 0` |
 | `AVIATOR_ROUND_GAP_SECONDS` | `1.5` | `> 0` |

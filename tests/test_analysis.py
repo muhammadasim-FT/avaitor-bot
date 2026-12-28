@@ -68,7 +68,8 @@ def test_independence_tests_separate_random_from_dependent() -> None:
 def test_no_model_beats_baseline_on_independent_rounds() -> None:
     result = compare_models(independent(2000), (1.5, 2.0), 0.03)
     for target in result["targets"].values():
-        assert "random_forest" in target["models"]
+        # Skipped where scikit-learn cannot load (e.g. a Windows policy block).
+        assert "random_forest" in {*target["models"], *target["skipped"]}
         assert not any(m.get("beats_baseline") for m in target["models"].values())
 
 

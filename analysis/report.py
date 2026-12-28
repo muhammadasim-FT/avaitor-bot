@@ -142,6 +142,7 @@ class LiveReporter:
         self.config = config
         self.report_path = report_path
         self.log_path = log_path
+        self.latest: dict[str, Any] | None = None
         self._pending: dict[str, Any] | None = None
         self._queue: queue.Queue[float | None] = queue.Queue()
         self._thread = threading.Thread(target=self._work, name="reporter", daemon=True)
@@ -174,6 +175,7 @@ class LiveReporter:
                 handle.write(json.dumps(record) + "\n")
             self._pending = None
         report = build_report(self.database, self.config)
+        self.latest = report
         write_json(self.report_path, report)
         self._pending = {
             key: report[key]

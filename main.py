@@ -18,6 +18,7 @@ import logging
 import sqlite3
 import sys
 from collections.abc import Sequence
+from pathlib import Path
 
 from capture.image_processor import ImageProcessingError
 from capture.ocr_reader import OCRError, OCRUnavailableError, resolve_tesseract_command
@@ -48,6 +49,17 @@ from engine.history import (
 from engine.multiplier_detector import MultiplierDetector
 from engine.predictor import estimate
 from engine.signals import consecutive_runs, evaluate_signals, rolling_stats
+from live.browser import BrowserError, open_in_chrome
+from live.observation import run_observation
+from live.region_selector import select_region
+from live.window import (
+    DEFAULT_TITLE,
+    Win32Windows,
+    WindowRegion,
+    WindowUnavailable,
+    load_region,
+    save_region,
+)
 from logging_config import setup_logging
 
 LOGGER = logging.getLogger("aviator.main")
@@ -76,6 +88,31 @@ def _build_parser() -> argparse.ArgumentParser:
         "--signals",
         action="store_true",
         help="Test whether any pattern in past rounds changes the next outcome.",
+    )
+    actions.add_argument(
+        "--select-region",
+        action="store_true",
+        help="Drag the multiplier area inside the Chrome game window and save it.",
+    )
+    actions.add_argument(
+        "--observe",
+        action="store_true",
+        help="LIVE_OBSERVATION: watch the Chrome window; no bets, real or virtual.",
+    )
+    parser.add_argument(
+        "--simulate",
+        action="store_true",
+        help="With --observe, also make virtual entries with a virtual balance.",
+    )
+    parser.add_argument(
+        "--open",
+        metavar="URL",
+        help="With --observe, open this page in Chrome first, then track it.",
+    )
+    parser.add_argument(
+        "--window-title",
+        default=DEFAULT_TITLE,
+        help="With --select-region, text in the Chrome window title.",
     )
     actions.add_argument(
         "--report", action="store_true", help="Print the prediction report as JSON."
@@ -332,6 +369,90 @@ def _run_monitor(
     return 0
 
 
+def _open_and_prepare(
+    args: argparse.Namespace, region_path: Path
+) -> WindowRegion | None:
+    """Open the page, wait for the user, and reuse or select the game region."""
+    open_in_chrome(args.open)
+    input("Sign in or choose demo mode in Chrome. When the game is running, press Enter...")
+    windows = Win32Windows()
+    try:
+        region = load_region(region_path)
+    except WindowUnavailable:
+        region = None
+    if region is not None:
+        window = windows.find(region.title)
+        if window is not None and (window.width, window.height) == (
+            region.window_width,
+            region.window_height,
+        ):
+            return region
+        print("The saved region does not fit this window; select it again.")
+    region = select_region(windows, args.window_title)
+    if region is not None:
+        save_region(region_path, region)
+    return region
+
+
+def _run_live(
+    args: argparse.Namespace, config: AppConfig, database: Database
+) -> int:
+    region_path = config.database_path.parent / "region.json"
+    try:
+        if args.select_region:
+            region = select_region(Win32Windows(), args.window_title)
+            if region is None:
+                print("Cancelled; nothing saved.")
+                return 1
+            save_region(region_path, region)
+            print(f"Saved {region.width}x{region.height} region to {region_path}")
+            return 0
+        ocr = OCRReader(config.ocr)
+        ocr.check_ready()
+        if args.open is not None:
+            region = _open_and_prepare(args, region_path)
+            if region is None:
+                print("Cancelled; nothing observed.")
+                return 1
+        else:
+            region = load_region(region_path)
+        print(
+            "LIVE_SIMULATION - virtual money only. Ctrl+C to stop."
+            if args.simulate
+            else "LIVE_OBSERVATION - no bets are placed or simulated. Ctrl+C to stop."
+        )
+        session_dir = run_observation(
+            config,
+            database,
+            Win32Windows(),
+            region,
+            ocr,
+            max_rounds=args.max_rounds,
+            duration=args.duration,
+            simulate=args.simulate,
+        )
+    except OCRUnavailableError as exc:
+        print(f"OCR unavailable: {exc}", file=sys.stderr)
+        return 2
+    except (KeyboardInterrupt, EOFError):
+        print("Cancelled.", file=sys.stderr)
+        return 130
+    except (
+        BrowserError,
+        WindowUnavailable,
+        ScreenCaptureError,
+        OCRError,
+        ImageProcessingError,
+        sqlite3.Error,
+        OSError,
+    ) as exc:
+        LOGGER.error("observation_failed", extra={"event": "observation_failed", "error": str(exc)})
+        print(f"Observation failed: {exc}", file=sys.stderr)
+        return 1
+    print(f"Session report: {session_dir / 'session_report.json'}")
+    return 0
+
+
 def _render_stats(config: AppConfig, database: Database) -> str:
     summary = summarize_history(database)
     lines = [f"Verified rounds: {summary.verified} (incomplete: {summary.incomplete})"]
@@ -463,13 +584,22 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    if (args.max_rounds is not None or args.duration is not None) and not args.monitor:
-        print("--max-rounds and --duration require --monitor.", file=sys.stderr)
+    if (args.max_rounds is not None or args.duration is not None) and not (
+        args.monitor or args.observe
+    ):
+        print("--max-rounds and --duration require --monitor or --observe.", file=sys.stderr)
         return 2
     if (args.max_rounds is not None and args.max_rounds < 1) or (
         args.duration is not None and not args.duration > 0
     ):
         print("--max-rounds and --duration must be positive.", file=sys.stderr)
+        return 2
+
+    if args.simulate and not args.observe:
+        print("--simulate requires --observe.", file=sys.stderr)
+        return 2
+    if args.open is not None and not args.observe:
+        print("--open requires --observe.", file=sys.stderr)
         return 2
 
     try:
@@ -521,6 +651,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             save_processed=args.save_processed,
         )
 
+    if args.observe or args.select_region:
+        return _run_live(args, config, database)
     if args.monitor:
         return _run_monitor(
             config, database, max_rounds=args.max_rounds, duration=args.duration

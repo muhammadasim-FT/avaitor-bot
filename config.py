@@ -144,12 +144,21 @@ class StrategyConfig:
     min_history_rounds: int = 50
     house_edge: float = 0.03
     payout_fee: float = 0.0
+    virtual_balance: float = 1000.0
+    max_stake_fraction: float = 0.05
 
     def __post_init__(self) -> None:
         if not _is_finite_number(self.house_edge) or not 0.0 <= self.house_edge < 1.0:
             raise ConfigError("strategy.house_edge must be in the range [0.0, 1.0).")
         if not _is_finite_number(self.payout_fee) or not 0.0 <= self.payout_fee < 1.0:
             raise ConfigError("strategy.payout_fee must be in the range [0.0, 1.0).")
+        if not _is_finite_number(self.virtual_balance) or self.virtual_balance <= 0.0:
+            raise ConfigError("strategy.virtual_balance must be a finite number > 0.")
+        if (
+            not _is_finite_number(self.max_stake_fraction)
+            or not 0.0 < self.max_stake_fraction <= 1.0
+        ):
+            raise ConfigError("strategy.max_stake_fraction must be in (0.0, 1.0].")
         if (
             not _is_finite_number(self.simulated_stake)
             or float(self.simulated_stake) <= 0.0
@@ -395,6 +404,8 @@ def _parse_strategy(source: Mapping[str, str]) -> StrategyConfig:
             min_history_rounds=_parse_int(source, "AVIATOR_MIN_HISTORY_ROUNDS", 50),
             house_edge=_parse_float(source, "AVIATOR_HOUSE_EDGE", 0.03),
             payout_fee=_parse_float(source, "AVIATOR_PAYOUT_FEE", 0.0),
+            virtual_balance=_parse_float(source, "AVIATOR_VIRTUAL_BALANCE", 1000.0),
+            max_stake_fraction=_parse_float(source, "AVIATOR_MAX_STAKE_FRACTION", 0.05),
         )
     except ConfigError as exc:
         raise ConfigError(f"Invalid strategy configuration: {exc}") from exc

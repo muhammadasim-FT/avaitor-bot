@@ -78,8 +78,9 @@ class GameController:
         duration: float | None = None,
         clock: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        should_stop: Callable[[], bool] = lambda: False,
     ) -> None:
-        """Poll until a limit is reached or the user presses Ctrl+C.
+        """Poll until a limit, ``should_stop`` or Ctrl+C.
 
         Raises:
             ScreenCaptureError: After several consecutive capture failures.
@@ -91,7 +92,9 @@ class GameController:
         started = clock()
         failures = 0
         try:
-            while max_rounds is None or self.verified_rounds < max_rounds:
+            while not should_stop() and (
+                max_rounds is None or self.verified_rounds < max_rounds
+            ):
                 tick = clock()
                 if duration is not None and tick - started >= duration:
                     break
