@@ -20,7 +20,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 APP_NAME = "Aviator Local Bot"
-APP_VERSION = "0.1.0"
+APP_VERSION = "0.2.0"
 BASE_DIR = Path(__file__).resolve().parent
 SIMULATION_ONLY = True
 
