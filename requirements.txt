@@ -1,0 +1,10 @@
+# Runtime dependencies (Python 3.12+; verified on Windows 11 with Python 3.14.6)
+mss==10.2.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+pillow==13.0.0
+pytesseract==0.3.13
+python-dotenv==1.2.5
+
+# Test tooling
+pytest==9.2.0
