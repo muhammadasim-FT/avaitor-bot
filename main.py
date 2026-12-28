@@ -4,13 +4,16 @@ Without arguments the application boots the foundation: load and validate
 configuration, configure structured logging, initialise the SQLite database,
 and print a status banner. With ``--ocr-probe`` it also takes exactly one
 screenshot, preprocesses the configured region, runs Tesseract OCR, prints the
-single-frame reading, and exits. Continuous monitoring, round detection,
-prediction, and simulated betting belong to later phases.
+single-frame reading, and exits. ``--monitor`` watches the region continuously,
+records rounds and runs simulated bets. ``--stats``, ``--backtest``,
+``--import-history`` and ``--export-history`` work on the stored history.
+Nothing here ever clicks, types, or places a real bet.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import sqlite3
 import sys
@@ -19,7 +22,10 @@ from collections.abc import Sequence
 from capture.image_processor import ImageProcessingError
 from capture.ocr_reader import OCRError, OCRUnavailableError, resolve_tesseract_command
 from capture.probe import format_probe_result, run_ocr_probe, save_image
-from capture.screen_reader import ScreenCaptureError
+from analysis.report import LiveReporter, build_analysis, build_report
+from automation.game_controller import GameController
+from capture.ocr_reader import OCRReader
+from capture.screen_reader import ScreenCaptureError, ScreenReader
 from config import (
     APP_NAME,
     APP_VERSION,
@@ -29,10 +35,23 @@ from config import (
     load_config,
 )
 from database.connection import Database, DatabaseError
+from database.models import VerificationStatus, list_rounds
+from engine.backtester import BettingRecord, run_backtest
+from engine.history import (
+    HistoryError,
+    export_history_csv,
+    import_history,
+    load_crash_history,
+    read_history_csv,
+    summarize_history,
+)
+from engine.multiplier_detector import MultiplierDetector
+from engine.predictor import estimate
+from engine.signals import consecutive_runs, evaluate_signals, rolling_stats
 from logging_config import setup_logging
 
 LOGGER = logging.getLogger("aviator.main")
-PHASE = 2
+PHASE = 7
 PROBE_REJECTED_EXIT_CODE = 3
 
 
@@ -44,7 +63,52 @@ def _build_parser() -> argparse.ArgumentParser:
             "decision-support application."
         ),
     )
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument(
+        "--monitor",
+        action="store_true",
+        help="Watch the region, record rounds and simulate bets until Ctrl+C.",
+    )
+    actions.add_argument(
+        "--stats", action="store_true", help="Summarise stored history and estimates."
+    )
+    actions.add_argument(
+        "--signals",
+        action="store_true",
+        help="Test whether any pattern in past rounds changes the next outcome.",
+    )
+    actions.add_argument(
+        "--report", action="store_true", help="Print the prediction report as JSON."
+    )
+    actions.add_argument(
+        "--analyze",
+        action="store_true",
+        help="Print distribution, anomaly, independence and strategy analysis as JSON.",
+    )
+    actions.add_argument(
+        "--backtest",
+        action="store_true",
+        help="Replay stored history chronologically against simple baselines.",
+    )
+    actions.add_argument(
+        "--import-history", metavar="CSV", help="Import verified rounds from a CSV file."
+    )
+    actions.add_argument(
+        "--export-history", metavar="CSV", help="Export verified rounds to a CSV file."
+    )
     parser.add_argument(
+        "--max-rounds",
+        type=int,
+        metavar="N",
+        help="With --monitor, stop after N verified rounds.",
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        metavar="SECONDS",
+        help="With --monitor, stop after this many seconds.",
+    )
+    actions.add_argument(
         "--ocr-probe",
         action="store_true",
         help=(
@@ -107,8 +171,8 @@ def _render_status(config: AppConfig, schema_version: int) -> str:
         "       AVIATOR LOCAL BOT",
         "====================================",
         "",
-        "Phase: 2 - Screen Capture and OCR Proof of Concept",
-        "Monitoring: NOT STARTED (Phase 3)",
+        "Phase: 7 - Integrated",
+        "Monitoring: NOT STARTED (use --monitor)",
         f"Execution Mode: {mode}",
         "Database: READY",
         f"  Path: {config.database_path}",
@@ -125,6 +189,7 @@ def _render_status(config: AppConfig, schema_version: int) -> str:
         "",
         f"{APP_NAME} v{APP_VERSION}",
         "No capture is running. Use --ocr-probe to test one screenshot and OCR pass.",
+        "See --help for --monitor, --stats, --backtest and history import/export.",
         "====================================",
     ]
     return "\n".join(lines)
@@ -225,6 +290,167 @@ def _run_probe(
     return 0 if reading.accepted else PROBE_REJECTED_EXIT_CODE
 
 
+def _run_monitor(
+    config: AppConfig,
+    database: Database,
+    *,
+    max_rounds: int | None,
+    duration: float | None,
+) -> int:
+    try:
+        ocr = OCRReader(config.ocr)
+        ocr.check_ready()
+        data_dir = config.database_path.parent
+        reporter = LiveReporter(
+            database,
+            config.strategy,
+            data_dir / "report.json",
+            data_dir / "research_signals.jsonl",
+        )
+        controller = GameController(config, database, on_verified=reporter.round_verified)
+        print("SIMULATION ONLY - watching the screen. Press Ctrl+C to stop.")
+        try:
+            with ScreenReader() as screen:
+                detector = MultiplierDetector(config.capture, screen, ocr)
+                controller.run(detector.sample, max_rounds=max_rounds, duration=duration)
+        finally:
+            reporter.close()
+    except OCRUnavailableError as exc:
+        print(f"OCR unavailable: {exc}", file=sys.stderr)
+        return 2
+    except (ScreenCaptureError, OCRError, ImageProcessingError, sqlite3.Error) as exc:
+        LOGGER.error("monitor_failed", extra={"event": "monitor_failed", "error": str(exc)})
+        print(f"Monitoring failed: {exc}", file=sys.stderr)
+        return 1
+    state = controller.session.state
+    print(
+        f"Rounds verified: {controller.verified_rounds}, "
+        f"incomplete: {controller.abandoned_rounds}. "
+        f"Simulated bets: {state.bets}, wins: {controller.session.wins}, "
+        f"net: {state.net:+.2f}."
+    )
+    return 0
+
+
+def _render_stats(config: AppConfig, database: Database) -> str:
+    summary = summarize_history(database)
+    lines = [f"Verified rounds: {summary.verified} (incomplete: {summary.incomplete})"]
+    if summary.verified:
+        lines.append(
+            f"Crash multiplier: median {summary.median:.2f}x, mean {summary.mean:.2f}x, "
+            f"range {summary.minimum:g}x-{summary.maximum:g}x"
+        )
+        with database.connection() as conn:
+            history = load_crash_history(conn)
+        lines.append("Historical frequency (95% interval) vs theoretical baseline:")
+        for target in config.strategy.cash_out_targets:
+            e = estimate(history, target, config.strategy.house_edge)
+            lines.append(
+                f"  >= {target:g}x: {e.probability:.3f} ({e.lower:.3f}-{e.upper:.3f}), "
+                f"baseline {e.baseline:.3f}"
+            )
+    lines.append("These describe past rounds. They do not predict the next one.")
+    return "\n".join(lines)
+
+
+def _render_signals(config: AppConfig, database: Database) -> str:
+    with database.connection() as conn:
+        # Every status, so that unverified rounds break the sequence.
+        rounds = list_rounds(conn)
+    history = [
+        r.crash_multiplier
+        for r in rounds
+        if r.verification_status is VerificationStatus.VERIFIED
+        and r.crash_multiplier is not None
+    ]
+    results = evaluate_signals(
+        consecutive_runs(rounds), config.strategy.cash_out_targets
+    )
+    lines = [f"SIGNAL TEST ({len(history)} verified rounds)"]
+    for stats in rolling_stats(history):
+        lines.append(
+            f"Last {stats.window}: median {stats.median:.2f}x, mean {stats.mean:.2f}x"
+        )
+    if not results:
+        return "\n".join([*lines, "Not enough consecutive rounds to test any signal."])
+    lines.append("Chance of reaching the target when the signal is on vs off:")
+    for r in results:
+        verdict = "HOLDS UP" if r.holds_up else "no evidence"
+        now = " [on now]" if r.active_now else ""
+        lines.append(
+            f"  {r.signal:<30} >= {r.target:g}x: {r.on_rate:.2f} (n={r.on_rounds}) "
+            f"vs {r.off_rate:.2f} (n={r.off_rounds})  p={r.p_value:.3f}  {verdict}{now}"
+        )
+    found = sum(r.holds_up for r in results)
+    lines.append(
+        f"{found} of {len(results)} signal/target pairs hold up."
+        if found
+        else "No signal holds up: past rounds give no usable hint about the next one."
+    )
+    return "\n".join(lines)
+
+
+def _record_line(record: BettingRecord) -> str:
+    roi = record.return_on_stake
+    roi_text = f"{roi:+.1%}" if roi is not None else "n/a"
+    return (
+        f"  {record.name:<14} bets {record.bets:>5}  wins {record.wins:>5}  "
+        f"net {record.net:>+10.2f}  return {roi_text}"
+    )
+
+
+def _render_backtest(config: AppConfig, database: Database) -> str:
+    with database.connection() as conn:
+        history = load_crash_history(conn)
+    report = run_backtest(history, config.strategy)
+    if not report.evaluated:
+        return (
+            f"Insufficient data: {report.rounds} verified round(s); more than "
+            f"{config.strategy.min_history_rounds} are needed."
+        )
+    lines = [
+        "CHRONOLOGICAL BACKTEST (simulation only)",
+        f"Rounds: {report.rounds}, evaluated: {report.evaluated}",
+        _record_line(report.strategy),
+        *[_record_line(record) for record in report.baselines],
+        "Forecast Brier score (lower is better), estimate vs baseline:",
+        *[
+            f"  >= {c.target:g}x: {c.estimate_brier:.4f} vs {c.baseline_brier:.4f} "
+            f"(predicted {c.mean_predicted:.3f}, observed {c.observed_rate:.3f})"
+            for c in report.calibrations
+        ],
+        "Past results do not show that any strategy will be profitable.",
+    ]
+    return "\n".join(lines)
+
+
+def _run_history_command(
+    args: argparse.Namespace, config: AppConfig, database: Database
+) -> int:
+    try:
+        if args.stats:
+            print(_render_stats(config, database))
+        elif args.report:
+            print(json.dumps(build_report(database, config.strategy), indent=2))
+        elif args.analyze:
+            print(json.dumps(build_analysis(database, config.strategy), indent=2))
+        elif args.signals:
+            print(_render_signals(config, database))
+        elif args.backtest:
+            print(_render_backtest(config, database))
+        elif args.import_history is not None:
+            rows = read_history_csv(args.import_history)
+            imported, duplicates = import_history(database, rows)
+            print(f"Imported {imported} round(s); skipped {duplicates} duplicate(s).")
+        else:
+            count = export_history_csv(database, args.export_history)
+            print(f"Exported {count} round(s) to {args.export_history}")
+    except (HistoryError, OSError, UnicodeError, sqlite3.Error) as exc:
+        print(f"History error: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     args = parser.parse_args([] if argv is None else list(argv))
@@ -235,6 +461,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             "--save-frame and --save-processed require --ocr-probe.",
             file=sys.stderr,
         )
+        return 2
+
+    if (args.max_rounds is not None or args.duration is not None) and not args.monitor:
+        print("--max-rounds and --duration require --monitor.", file=sys.stderr)
+        return 2
+    if (args.max_rounds is not None and args.max_rounds < 1) or (
+        args.duration is not None and not args.duration > 0
+    ):
+        print("--max-rounds and --duration must be positive.", file=sys.stderr)
         return 2
 
     try:
@@ -285,6 +520,21 @@ def main(argv: Sequence[str] | None = None) -> int:
             save_frame=args.save_frame,
             save_processed=args.save_processed,
         )
+
+    if args.monitor:
+        return _run_monitor(
+            config, database, max_rounds=args.max_rounds, duration=args.duration
+        )
+    if (
+        args.stats
+        or args.signals
+        or args.report
+        or args.analyze
+        or args.backtest
+        or args.import_history is not None
+        or args.export_history is not None
+    ):
+        return _run_history_command(args, config, database)
 
     print(_render_status(config, schema_version))
     return 0

@@ -88,7 +88,7 @@ def _json_events(text: str) -> list[dict[str, object]]:
     return events
 
 
-def test_main_bootstraps_database_logging_and_phase2_status(
+def test_main_bootstraps_database_logging_and_status(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     _clear_aviator_environment(monkeypatch)
@@ -101,8 +101,8 @@ def test_main_bootstraps_database_logging_and_phase2_status(
     exit_code, stdout, stderr = _invoke_main(capsys)
 
     assert exit_code == 0
-    assert "Phase: 2 - Screen Capture and OCR Proof of Concept" in stdout
-    assert "Monitoring: NOT STARTED (Phase 3)" in stdout
+    assert "Phase: 7 - Integrated" in stdout
+    assert "Monitoring: NOT STARTED (use --monitor)" in stdout
     assert "Execution Mode: SIMULATION ONLY" in stdout
     assert "Database: READY" in stdout
     assert "Capture Region: full monitor 1" in stdout
@@ -110,15 +110,15 @@ def test_main_bootstraps_database_logging_and_phase2_status(
     assert str(fake_tesseract) in stdout
     assert "Language: eng (minimum confidence 0.65)" in stdout
     assert "No capture is running. Use --ocr-probe" in stdout
-    assert "Aviator Local Bot v0.2.0" in stdout
+    assert "Aviator Local Bot v1.0.0" in stdout
     assert "AVIATOR LOCAL BOT" in stdout
     events = _json_events(stderr)
     assert any(event["event"] == "database_ready" for event in events)
     starting = next(
         event for event in events if event["event"] == "application_starting"
     )
-    assert starting["phase"] == 2
-    assert starting["version"] == "0.2.0"
+    assert starting["phase"] == 7
+    assert starting["version"] == "1.0.0"
     assert database_path.is_file()
     assert log_path.is_file()
     assert Database(database_path).schema_version() == 1
@@ -357,3 +357,48 @@ def test_main_probe_cleans_up_managed_logging_handlers_after_failure(
 
     assert exit_code == 2
     assert list(root.handlers) == before_handlers
+
+
+def test_main_history_commands(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _clear_aviator_environment(monkeypatch)
+    _set_isolated_paths(tmp_path, monkeypatch)
+    monkeypatch.setenv("AVIATOR_MIN_HISTORY_ROUNDS", "1")
+    source = tmp_path / "rounds.csv"
+    source.write_text(
+        "round_number,start_time,end_time,crash_multiplier\n"
+        "1,2026-01-01T00:00:00+00:00,2026-01-01T00:00:05+00:00,2.5\n"
+        "2,2026-01-01T00:01:00+00:00,2026-01-01T00:01:05+00:00,1.2\n",
+        encoding="utf-8",
+    )
+    for argv, expected in (
+        (["--backtest"], "Insufficient data"),
+        (["--import-history", str(source)], "Imported 2 round(s)"),
+        (["--stats"], "Verified rounds: 2"),
+        (["--report"], '"recommendation"'),
+        (["--analyze"], '"independence"'),
+        (["--signals"], "SIGNAL TEST (2 verified rounds)"),
+        (["--backtest"], "CHRONOLOGICAL BACKTEST"),
+        (["--export-history", str(tmp_path / "out.csv")], "Exported 2 round(s)"),
+    ):
+        exit_code, stdout, _ = _invoke_main(capsys, argv)
+        assert exit_code == 0
+        assert expected in stdout
+
+    exit_code, _, stderr = _invoke_main(
+        capsys, ["--import-history", str(tmp_path / "missing.csv")]
+    )
+    assert exit_code == 1
+    assert "History error" in stderr
+
+
+@pytest.mark.parametrize(
+    "argv", [["--max-rounds", "1"], ["--monitor", "--duration", "0"]]
+)
+def test_main_rejects_bad_monitor_limits(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], argv: list[str]
+) -> None:
+    _clear_aviator_environment(monkeypatch)
+    exit_code, _, _ = _invoke_main(capsys, argv)
+    assert exit_code == 2

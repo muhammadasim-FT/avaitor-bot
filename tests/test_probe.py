@@ -92,6 +92,9 @@ class FakeOCRReader:
             raise self.ready_error
         return "test-version"
 
+    def second_opinion(self, first: OCRReading, image: np.ndarray) -> OCRReading:
+        return first
+
     def read(self, image: np.ndarray, *, preprocess: bool = True) -> OCRReading:
         self.events.append("read")
         self.read_calls.append((image, preprocess))

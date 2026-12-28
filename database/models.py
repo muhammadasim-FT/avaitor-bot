@@ -36,6 +36,7 @@ __all__ = [
     "get_simulation_result",
     "list_observations",
     "list_rounds",
+    "mark_round_incomplete",
     "record_decision",
     "record_observation",
     "record_simulation_result",
@@ -320,6 +321,21 @@ def verify_round(
         raise RoundStateError(
             f"Round {round_id} could not be verified from its current state."
         )
+    return _get_round_or_raise(conn, round_id)
+
+
+def mark_round_incomplete(conn: sqlite3.Connection, round_id: int) -> Round:
+    """Close a pending round whose crash result was never confirmed."""
+    _require_positive_int(round_id, "round_id")
+    existing = _get_round_or_raise(conn, round_id)
+    if existing.verification_status is VerificationStatus.INCOMPLETE:
+        return existing
+    if existing.verification_status is not VerificationStatus.PENDING:
+        raise RoundStateError(f"Round {round_id} is not pending.")
+    conn.execute(
+        "UPDATE rounds SET verification_status = ? WHERE id = ?",
+        (VerificationStatus.INCOMPLETE.value, round_id),
+    )
     return _get_round_or_raise(conn, round_id)
 
 

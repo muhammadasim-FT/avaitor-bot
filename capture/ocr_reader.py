@@ -20,7 +20,7 @@ import re
 import shutil
 import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any
@@ -28,7 +28,7 @@ from typing import Any
 import numpy as np
 import pytesseract
 
-from capture.image_processor import preprocess_for_ocr
+from capture.image_processor import preprocess_for_ocr, tighten_to_glyphs
 from config import BASE_DIR, OCRConfig
 
 __all__ = [
@@ -344,6 +344,35 @@ class OCRReader:
                 "language pack or change AVIATOR_OCR_LANGUAGE."
             )
         return version
+
+    def second_opinion(self, first: OCRReading, image: np.ndarray) -> OCRReading:
+        """Re-read a rejected frame with a different preparation of the image.
+
+        Tesseract often reads a multiplier correctly yet reports very low
+        confidence (repeated zeros especially). The reading is accepted when
+        both passes produce the same valid text, or when the first pass found no
+        multiplier and the second is confident. Otherwise ``first`` is kept.
+
+        Args:
+            first: Result of the normal pass.
+            image: The unprocessed captured image.
+        """
+        if first.accepted:
+            return first
+        prepared = tighten_to_glyphs(image)
+        if prepared is None:
+            return first
+        second = self.read(prepared, preprocess=False)
+        if second.multiplier is None:
+            return first
+        agrees = first.text == second.text
+        if not agrees and not (first.multiplier is None and second.accepted):
+            return first
+        return replace(
+            second,
+            confidence=max(first.confidence, second.confidence) if agrees else second.confidence,
+            status=OCRStatus.ACCEPTED,
+        )
 
     def read(self, image: np.ndarray, *, preprocess: bool = True) -> OCRReading:
         """OCR one image and validate the multiplier candidate.

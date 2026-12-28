@@ -20,7 +20,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 APP_NAME = "Aviator Local Bot"
-APP_VERSION = "0.2.0"
+APP_VERSION = "1.0.0"
 BASE_DIR = Path(__file__).resolve().parent
 SIMULATION_ONLY = True
 
@@ -142,8 +142,14 @@ class StrategyConfig:
     max_session_loss: float = 50.0
     max_bets_per_session: int = 20
     min_history_rounds: int = 50
+    house_edge: float = 0.03
+    payout_fee: float = 0.0
 
     def __post_init__(self) -> None:
+        if not _is_finite_number(self.house_edge) or not 0.0 <= self.house_edge < 1.0:
+            raise ConfigError("strategy.house_edge must be in the range [0.0, 1.0).")
+        if not _is_finite_number(self.payout_fee) or not 0.0 <= self.payout_fee < 1.0:
+            raise ConfigError("strategy.payout_fee must be in the range [0.0, 1.0).")
         if (
             not _is_finite_number(self.simulated_stake)
             or float(self.simulated_stake) <= 0.0
@@ -201,6 +207,31 @@ class StrategyConfig:
 
 
 @dataclass(frozen=True, slots=True)
+class DetectionConfig:
+    """Thresholds used to recognise where rounds start and end."""
+
+    stable_readings: int = 3
+    stable_seconds: float = 1.0
+    gap_seconds: float = 1.5
+    timeout_seconds: float = 5.0
+    max_jump_factor: float = 1.5
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.stable_readings, bool)
+            or not isinstance(self.stable_readings, int)
+            or self.stable_readings < 2
+        ):
+            raise ConfigError("detection.stable_readings must be an integer >= 2.")
+        for name in ("stable_seconds", "gap_seconds", "timeout_seconds"):
+            value = getattr(self, name)
+            if not _is_finite_number(value) or value <= 0.0:
+                raise ConfigError(f"detection.{name} must be a finite number > 0.")
+        if not _is_finite_number(self.max_jump_factor) or self.max_jump_factor <= 1.0:
+            raise ConfigError("detection.max_jump_factor must be a finite number > 1.0.")
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     """Fully validated application configuration."""
 
@@ -211,6 +242,7 @@ class AppConfig:
     ocr: OCRConfig
     strategy: StrategyConfig
     base_dir: Path = BASE_DIR
+    detection: DetectionConfig = DetectionConfig()
 
 
 def _clean(source: Mapping[str, str], name: str) -> str | None:
@@ -361,9 +393,24 @@ def _parse_strategy(source: Mapping[str, str]) -> StrategyConfig:
             max_session_loss=_parse_float(source, "AVIATOR_MAX_SESSION_LOSS", 50.0),
             max_bets_per_session=_parse_int(source, "AVIATOR_MAX_BETS_PER_SESSION", 20),
             min_history_rounds=_parse_int(source, "AVIATOR_MIN_HISTORY_ROUNDS", 50),
+            house_edge=_parse_float(source, "AVIATOR_HOUSE_EDGE", 0.03),
+            payout_fee=_parse_float(source, "AVIATOR_PAYOUT_FEE", 0.0),
         )
     except ConfigError as exc:
         raise ConfigError(f"Invalid strategy configuration: {exc}") from exc
+
+
+def _parse_detection(source: Mapping[str, str]) -> DetectionConfig:
+    try:
+        return DetectionConfig(
+            stable_readings=_parse_int(source, "AVIATOR_CRASH_STABLE_READINGS", 3),
+            stable_seconds=_parse_float(source, "AVIATOR_CRASH_STABLE_SECONDS", 1.0),
+            gap_seconds=_parse_float(source, "AVIATOR_ROUND_GAP_SECONDS", 1.5),
+            timeout_seconds=_parse_float(source, "AVIATOR_ROUND_TIMEOUT_SECONDS", 5.0),
+            max_jump_factor=_parse_float(source, "AVIATOR_MAX_JUMP_FACTOR", 1.5),
+        )
+    except ConfigError as exc:
+        raise ConfigError(f"Invalid detection configuration: {exc}") from exc
 
 
 def _parse_logging_paths(source: Mapping[str, str]) -> Path | None:
@@ -417,4 +464,5 @@ def load_config(
         ocr=_parse_ocr(source),
         strategy=_parse_strategy(source),
         base_dir=BASE_DIR,
+        detection=_parse_detection(source),
     )

@@ -651,3 +651,38 @@ def test_real_tesseract_missing_language_is_reported(
         assert "zzz_missing" in str(exc)
     else:  # pragma: no cover - only when the odd language actually exists
         pytest.skip("The synthetic missing language unexpectedly exists.")
+
+
+@pytest.mark.parametrize("text", ["1.00x", "2.00x", "3.00x", "100.00x"])
+def test_second_opinion_recovers_low_confidence_values(
+    real_reader: OCRReader, text: str
+) -> None:
+    image = render_multiplier_image(text, font_size=85)
+    reading = real_reader.second_opinion(real_reader.read(image), image)
+    assert (reading.accepted, reading.text) == (True, text)
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "accepted"),
+    [
+        (("2.00x", 0.1), ("2.00x", 0.2), True),
+        (("2.80x", 0.1), ("2.00x", 0.9), False),
+        (("junk", 0.9), ("2.00x", 0.9), True),
+        (("junk", 0.9), ("2.00x", 0.2), False),
+        (("2.00x", 0.1), ("junk", 0.9), False),
+    ],
+)
+def test_second_opinion_rules(
+    monkeypatch: pytest.MonkeyPatch,
+    first: tuple[str, float],
+    second: tuple[str, float],
+    accepted: bool,
+) -> None:
+    reader = object.__new__(OCRReader)
+    monkeypatch.setattr(
+        reader, "read", lambda _image, **_kw: reading_from_words([second], 0.65), raising=False
+    )
+    image = np.full((60, 120), 255, dtype=np.uint8)
+    image[20:40, 30:90] = 0
+    result = reader.second_opinion(reading_from_words([first], 0.65), image)
+    assert result.accepted is accepted

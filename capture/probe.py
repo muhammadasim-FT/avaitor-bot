@@ -80,6 +80,7 @@ def run_ocr_probe(
     ocr_started = time.perf_counter()
     processed = preprocess_for_ocr(frame.image)
     reading = reader.read(processed, preprocess=False)
+    reading = reader.second_opinion(reading, frame.image)
     ocr_seconds = time.perf_counter() - ocr_started
     return ProbeResult(
         frame=frame,

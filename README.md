@@ -1,8 +1,8 @@
 # Aviator Local Bot
 
-A lightweight, local, **simulation-only** monitoring and decision-support project for the Aviator game. It is being built incrementally in seven phases. The repository currently contains **Phase 1 (foundation)** and **Phase 2 (screen capture and OCR proof of concept)**.
+A lightweight, local, **simulation-only** monitoring and decision-support project for the Aviator game. All seven planned phases are implemented.
 
-> **Status:** Phase 2 is complete and tested, and is awaiting approval before Phase 3 starts. The application can now take one screenshot of a configured monitor region and run a single Tesseract OCR pass as a diagnostic probe. Continuous monitoring, round detection, prediction, simulated betting, and live transactions are **not** implemented.
+> **Status:** the application reads a configured screen region, detects rounds, stores them in SQLite, estimates historical frequencies, and simulates bets and backtests. It never clicks, types, contacts a website, or places a real bet. It has **not** been verified against the real Aviator interface.
 
 ## Scope and honest limitations
 
@@ -58,32 +58,57 @@ Copy-Item .env.example .env
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-`main.py` loads and validates configuration, configures JSON logging, initialises `data/aviator.db`, prints a status banner, and exits cleanly. It does **not** capture the screen unless `--ocr-probe` is passed. Example banner:
+Without arguments, `main.py` loads configuration, initialises the database, prints a status banner and exits without capturing anything.
 
-```text
-{"timestamp": "...", "level": "INFO", "logger": "aviator.main", "message": "application_starting", "event": "application_starting", "version": "0.2.0", "phase": 2}
-{"timestamp": "...", "level": "INFO", "logger": "aviator.main", "message": "database_ready", "event": "database_ready", "database_path": "D:\\other\\bot-game\\aviator-bot\\data\\aviator.db", "schema_version": 1}
-====================================
-       AVIATOR LOCAL BOT
-====================================
+## Monitoring and history
 
-Phase: 2 - Screen Capture and OCR Proof of Concept
-Monitoring: NOT STARTED (Phase 3)
-Execution Mode: SIMULATION ONLY
-Database: READY
-  Path: D:\other\bot-game\aviator-bot\data\aviator.db
-  Schema Version: 1
-Log Level: INFO
-Log File: D:\other\bot-game\aviator-bot\data\aviator.log
-Capture Region: full monitor 1
-OCR Executable: FOUND
-  C:\Users\Asim\AppData\Local\Programs\Tesseract-OCR\tesseract.exe
-  Language: eng (minimum confidence 0.65)
+Set `AVIATOR_REGION_*` tightly around the multiplier, check it with `--ocr-probe`, then:
 
-Aviator Local Bot v0.2.0
-No capture is running. Use --ocr-probe to test one screenshot and OCR pass.
-====================================
+```powershell
+.\.venv\Scripts\python.exe main.py --monitor
 ```
+
+```powershell
+.\.venv\Scripts\python.exe main.py --stats
+```
+
+```powershell
+.\.venv\Scripts\python.exe main.py --backtest
+```
+
+```powershell
+.\.venv\Scripts\python.exe main.py --signals
+```
+
+`--signals` shows rolling median and mean, then tests patterns such as "3 rounds in a row below 2x": how often each target was reached when the pattern was present and when it was not. A pattern "holds up" only with at least 30 rounds on each side, a p-value corrected for the number of patterns tried, and the same direction in both halves of the data. Rounds separated by missed or unverified rounds are not treated as consecutive. If outcomes are independent, as expected, nothing should hold up.
+
+```powershell
+.\.venv\Scripts\python.exe main.py --import-history data\rounds.csv
+```
+
+```powershell
+.\.venv\Scripts\python.exe main.py --export-history data\rounds.csv
+```
+
+`--monitor` runs until Ctrl+C; `--max-rounds N` and `--duration SECONDS` stop it earlier. CSV columns are `round_number` (may be blank), `start_time`, `end_time` (ISO-8601 with timezone) and `crash_multiplier`. An import is all-or-nothing.
+
+### How a round is detected
+
+- Only `ACCEPTED` readings count. An unreadable frame is "unknown", never a crash.
+- A value that stops changing (3 identical readings over at least 1 s) is a crash candidate. It is confirmed when the display disappears or a lower value starts, and withdrawn if it resumes rising.
+- A single surprising reading is ignored unless a second one agrees.
+- A round whose end is never seen is stored as `incomplete` with no result, and any simulated bet on it is `VOID`.
+- Rounds joined mid-flight are recorded but not bet on.
+
+Incomplete rounds are left out of the statistics. If some crash sizes are missed more often than others, the estimates will be biased, so watch the incomplete count in `--stats`.
+
+### Estimates and decisions
+
+- `P(crash >= target)` is the historical frequency with a 95% Wilson interval, shown beside the baseline `(1 - house edge) / target`.
+- With fewer than `AVIATOR_MIN_HISTORY_ROUNDS` verified rounds the decision is always `SKIP`.
+- A target is eligible when its frequency reaches `AVIATOR_MIN_ESTIMATED_PROBABILITY`; the eligible target with the highest estimated value is chosen. This can recommend a bet whose interval includes a loss-making probability.
+- Simulated betting stops at the consecutive-loss, session-loss or bet-count limit. A session is one `--monitor` run; a backtest is one session over the whole history.
+- `--backtest` decides each round using earlier rounds only and compares against always betting each target.
 
 ### Phase 2 prerequisite and Tesseract setup
 
@@ -131,7 +156,8 @@ Timing: capture 0.073s, preprocess + OCR 0.208s
 - The normalized text must strictly match ASCII digits with an optional decimal part and a required `x` suffix: `^[0-9]+(?:\.[0-9]+)?[xX]$`. Examples: `1x`, `1.0x`, `2.45x`, `10.50x`. Bare numbers, extra tokens, bad punctuation, and negative values are rejected.
 - The numeric value must be finite and `>= 1.0`.
 - Confidence is the mean **word** confidence reported by Tesseract, converted from Tesseract's 0–100 scale to `[0.0, 1.0]`. Non-word rows (confidence `-1`) and blank tokens are ignored.
-- Acceptance requires both a valid multiplier and `confidence >= AVIATOR_OCR_MIN_CONFIDENCE`.
+- Acceptance requires a valid multiplier and `confidence >= AVIATOR_OCR_MIN_CONFIDENCE`, or the second-pass rule below.
+- **Second pass:** Tesseract often reads a value correctly but reports very low confidence, especially with repeated zeros (`1.00x`, `2.00x`). A rejected frame is re-read from a tightly cropped, resized copy and accepted if both passes give the same valid text (or the first found no multiplier and the second is confident). On 168 synthetic images this raised correct acceptances from 92 to 163 with no wrong ones. An accepted reading can therefore have a confidence below the threshold.
 
 | Status | Meaning |
 |---|---|
@@ -160,10 +186,9 @@ In PowerShell, check `$LASTEXITCODE` after running `main.py`.
 ### Known Phase 2 limitations
 
 - **Not yet tested against the real Aviator UI.** Verification used synthetic Consolas Bold text. Different fonts, sizes, anti-aliasing, animated digits, gradients, and overlapping graphics may be misread; the strict format check and confidence threshold are intended to reject uncertain output rather than guess.
-- **One OCR pipeline only.** Tesseract takes roughly 0.2–0.6 s per call on this machine, mostly startup cost. Phase 2 deliberately runs one preprocessing/OCR pass instead of trying several variants. Continuous high-rate monitoring is a Phase 3 design question.
+- **One OCR pipeline only.** Tesseract takes roughly 0.2–0.6 s per call on this machine, mostly startup cost. Phase 2 deliberately runs one preprocessing/OCR pass instead of trying several variants. Monitoring therefore samples only a few times per second.
 - **Whole-monitor default.** Leaving the region blank captures the full monitor. That works for a probe, but configuring `AVIATOR_REGION_*` around the multiplier is strongly recommended for speed and accuracy. Region coordinates are relative to the selected monitor in physical pixels and must fit fully inside it; clipping is rejected.
 - **Image saving is diagnostic only.** `--save-frame` and `--save-processed` accept `.png`, `.jpg`, `.jpeg`, and `.bmp`; the preprocessed image is binary so `.png` is recommended. They require `--ocr-probe`. `data/*` is gitignored, so `data\captures\...` is a convenient output location.
-- **No persistence of readings.** The probe writes normal application logs but does not insert observations into SQLite; that belongs to Phase 4.
 - **No accuracy or profitability claims.** One accepted synthetic probe says nothing about future game results.
 
 ## Project structure
@@ -177,8 +202,17 @@ aviator-bot/
 │   ├── image_processor.py      # OpenCV preprocessing for single-line OCR
 │   ├── ocr_reader.py           # Tesseract discovery, config, validation and statuses
 │   └── probe.py                # One-frame capture→preprocess→OCR probe + image saving
-├── engine/                     # Phase 3-5 modules (package placeholder now)
-├── automation/                 # Phase 6 modules (package placeholder now)
+├── engine/
+│   ├── multiplier_detector.py  # Capture + OCR -> samples
+│   ├── round_detector.py       # Round state machine
+│   ├── history.py              # Recovery, CSV import/export, summary
+│   ├── predictor.py            # Frequencies, intervals, calibration
+│   ├── strategy.py             # BET/SKIP with risk limits
+│   ├── signals.py              # Pattern tests and rolling statistics
+│   └── backtester.py           # Chronological replay and baselines
+├── automation/
+│   ├── game_controller.py      # Monitoring loop; never controls the game
+│   └── simulated_betting.py    # Settlement and session totals
 ├── database/
 │   ├── __init__.py
 │   ├── connection.py           # SQLite lifecycle, schema v1, transactions
@@ -195,7 +229,11 @@ aviator-bot/
 │   ├── test_ocr_reader.py
 │   ├── test_probe.py
 │   ├── test_region_config.py
-│   └── test_screen_reader.py
+│   ├── test_screen_reader.py
+│   ├── test_round_detector.py
+│   ├── test_strategy.py
+│   ├── test_history_and_controller.py
+│   └── replay.py               # Scripted samples
 ├── data/
 │   └── .gitkeep                # Runtime DB/logs/captures are gitignored
 ├── .env.example
@@ -207,8 +245,6 @@ aviator-bot/
 └── README.md
 ```
 
-Modules for later phases (`engine/multiplier_detector.py`, `engine/round_detector.py`, `engine/history.py`, `engine/predictor.py`, `engine/strategy.py`, `automation/game_controller.py`, `automation/simulated_betting.py`, and their tests) will be added during their respective phases rather than created as empty stubs.
-
 ## Configuration
 
 `config.py` reads environment variables, loading `.env` from the project root when no explicit mapping is supplied. Real process environment variables take precedence over `.env`. Invalid values raise `ConfigError` at startup. Paths may be absolute or relative to the project root.
@@ -219,7 +255,7 @@ Modules for later phases (`engine/multiplier_detector.py`, `engine/round_detecto
 | `AVIATOR_LOG_LEVEL` | `INFO` | `DEBUG`, `INFO`, `WARNING`, `ERROR`, or `CRITICAL` |
 | `AVIATOR_LOG_FILE` | `data/aviator.log` | Rotating JSON-lines file; blank disables file logging |
 | `AVIATOR_CAPTURE_MONITOR` | `1` | MSS monitor number (`>= 1`, `1` is primary) |
-| `AVIATOR_CAPTURE_INTERVAL_SECONDS` | `0.25` | Finite number `> 0`; stored for Phase 3, unused by the one-shot probe |
+| `AVIATOR_CAPTURE_INTERVAL_SECONDS` | `0.25` | Finite number `> 0`; pause target between monitoring samples |
 | `AVIATOR_REGION_LEFT`, `_TOP`, `_WIDTH`, `_HEIGHT` | blank | Crop within the selected monitor in physical pixels; set all four or leave all four blank for the full monitor. `left/top >= 0`, `width/height > 0` |
 | `AVIATOR_TESSERACT_CMD` | `tesseract` | Executable name or path; must not be blank. See resolution order above. |
 | `AVIATOR_OCR_LANGUAGE` | `eng` | Tesseract language code(s); must not be blank; data must be installed |
@@ -232,7 +268,13 @@ Modules for later phases (`engine/multiplier_detector.py`, `engine/round_detecto
 | `AVIATOR_MAX_CONSECUTIVE_LOSSES` | `3` | Integer `>= 1` |
 | `AVIATOR_MAX_SESSION_LOSS` | `50.0` | Finite `> 0` |
 | `AVIATOR_MAX_BETS_PER_SESSION` | `20` | Integer `>= 1` |
-| `AVIATOR_MIN_HISTORY_ROUNDS` | `50` | Integer `>= 1`; used by later phases for the "insufficient data" guard |
+| `AVIATOR_MIN_HISTORY_ROUNDS` | `50` | Integer `>= 1`; minimum verified rounds before any `BET` |
+| `AVIATOR_HOUSE_EDGE` | `0.03` | In `[0.0, 1.0)`; assumption used for the baseline only |
+| `AVIATOR_CRASH_STABLE_READINGS` | `3` | Integer `>= 2` |
+| `AVIATOR_CRASH_STABLE_SECONDS` | `1.0` | `> 0` |
+| `AVIATOR_ROUND_GAP_SECONDS` | `1.5` | `> 0` |
+| `AVIATOR_ROUND_TIMEOUT_SECONDS` | `5.0` | `> 0` |
+| `AVIATOR_MAX_JUMP_FACTOR` | `1.5` | `> 1` |
 
 There is deliberately no environment variable for live mode. `SIMULATION_ONLY` is a Python constant, not configuration.
 
@@ -270,7 +312,7 @@ Typed dataclasses and functions are provided for the next phases: `create_round`
 Current result:
 
 ```text
-280 passed
+334 passed
 ```
 
 The suite covers:
@@ -284,6 +326,7 @@ The suite covers:
 - **Preprocessing:** grayscale conversion, auto-scale bounds, dark-on-light and light-on-dark handling, option validation, and input immutability.
 - **OCR parsing:** multiplier format rules, whitespace/`X` normalization, confidence averaging and threshold boundaries, Tesseract row filtering, status ordering, command resolution (explicit path, `PATH`, standard Windows folders), readiness checks, wrapped Tesseract errors, and timeout handling.
 - **Probe orchestration:** readiness checked before capture, single capture/preprocess/OCR pass, owned-resource cleanup on failure, image saving (including Unicode paths), report formatting, and exit-code mapping.
+- **Rounds, strategy and history:** state-machine edge cases, controller persistence and settlement, risk limits, no-lookahead backtest, CSV validation.
 - **Real local Tesseract integration:** synthetic Consolas Bold multipliers (white-on-dark, dark-on-light, noisy JPEG, yellow-on-dark), already-preprocessed input, low-confidence rejection, blank-image rejection, missing language reporting, and a fake-MSS capture→preprocess→OCR pipeline. These tests use real Tesseract when installed and skip cleanly if Tesseract or a suitable font is unavailable.
 
 Tests use pytest's `tmp_path` and never touch `data/aviator.db`. Synthetic test images are generated at test time; no binary fixtures are stored.
@@ -293,11 +336,11 @@ Tests use pytest's `tmp_path` and never touch `data/aviator.db`. Synthetic test 
 | Phase | Scope | Status |
 |---|---|---|
 | 1 | Project setup, dependencies, configuration, logging, SQLite | Complete |
-| 2 | Screen capture and OCR proof of concept | **Complete; awaiting approval** |
-| 3 | Multiplier extraction and round-detection state machine | Not started |
-| 4 | Historical data collection and validation | Not started |
-| 5 | Statistical prediction, uncertainty, and decision strategy | Not started |
-| 6 | Simulated betting, cash-out logic, and chronological backtesting | Not started |
-| 7 | Integration, full testing, and final documentation | Not started |
+| 2 | Screen capture and OCR proof of concept | Complete |
+| 3 | Multiplier extraction and round-detection state machine | Complete |
+| 4 | Historical data collection and validation | Complete |
+| 5 | Statistical estimates, uncertainty, and decision strategy | Complete |
+| 6 | Simulated betting and chronological backtesting | Complete |
+| 7 | Integration, testing, and documentation | Complete |
 
-Phase 3 must treat OCR failure as "unknown", never as a crash. Phase 5 must return probabilities with observation counts and uncertainty, and Phase 6 must evaluate decisions only on data available at that point in time. Those behaviours are design requirements for later phases, not implemented claims today.
+Remaining work is verification against the real interface. Its fonts, colours and animations may need a different crop, preprocessing or detection thresholds, especially if the final (crashed) multiplier is drawn in a colour that OCR reads poorly.

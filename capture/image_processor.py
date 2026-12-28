@@ -31,6 +31,7 @@ __all__ = [
     "auto_scale_for_height",
     "convert_to_grayscale",
     "preprocess_for_ocr",
+    "tighten_to_glyphs",
 ]
 
 
@@ -156,3 +157,29 @@ def preprocess_for_ocr(
             value=255,
         )
     return np.ascontiguousarray(binary)
+
+
+def tighten_to_glyphs(image: np.ndarray, *, text_height: int = 40) -> np.ndarray | None:
+    """Crop to the text and resize it to a fixed height, for a second OCR pass.
+
+    Returns ``None`` when there is no text-sized dark shape to crop to.
+    """
+    binary = preprocess_for_ocr(image, scale=1.0, use_clahe=False, border_px=0)
+    points = cv2.findNonZero(255 - binary)
+    if points is None:
+        return None
+    x, y, width, height = cv2.boundingRect(points)
+    if height < 8:
+        return None
+    factor = text_height / height
+    glyphs = cv2.resize(
+        binary[y : y + height, x : x + width],
+        None,
+        fx=factor,
+        fy=factor,
+        interpolation=cv2.INTER_AREA if factor < 1 else cv2.INTER_CUBIC,
+    )
+    border = DEFAULT_BORDER_PX
+    return cv2.copyMakeBorder(
+        glyphs, border, border, border, border, cv2.BORDER_CONSTANT, value=255
+    )
